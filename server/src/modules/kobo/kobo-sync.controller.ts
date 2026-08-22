@@ -399,7 +399,7 @@ export class KoboSyncController {
       const states = body.ReadingStates as Record<string, unknown>[] | undefined;
       const statePayload = states?.[0] ?? body;
       const result = await this.readingStateService.upsertState(
-        user.id,
+        user,
         id,
         statePayload,
         settings.readingThreshold,

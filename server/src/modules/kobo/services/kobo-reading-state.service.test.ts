@@ -1,8 +1,10 @@
 import { Logger } from '@nestjs/common';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import type { RequestUser } from '../../../common/types/request-user';
 
 import { KoboReadingStateService } from './kobo-reading-state.service';
 import { createCapturingDb } from '../../../common/test-utils/capture-sql-db';
-import { ACHIEVEMENT_EVENT_BOOK_PROGRESS_CHANGED } from '../../achievement/achievement-events.service';
+import { ACHIEVEMENT_EVENT_BOOK_PROGRESS_CHANGED, ACHIEVEMENT_EVENT_READING_SESSION_SAVED } from '../../achievement/achievement-events.service';
 
 function makeInsertChain() {
   const onConflictDoUpdate = vi.fn().mockResolvedValue(undefined);
@@ -31,7 +33,8 @@ function makeUpdateChain() {
 }
 
 function makeDb() {
-  return {
+  const transactionExecute = vi.fn().mockResolvedValue(undefined);
+  const db = {
     query: {
       books: { findFirst: vi.fn() },
       koboLibrarySnapshots: { findFirst: vi.fn() },
@@ -41,7 +44,11 @@ function makeDb() {
     insert: vi.fn(),
     update: vi.fn(() => makeUpdateChain()),
     execute: vi.fn().mockResolvedValue(undefined),
+    transaction: vi.fn(),
+    transactionExecute,
   };
+  db.transaction.mockImplementation(async (callback: (tx: typeof db) => Promise<unknown>) => callback({ ...db, execute: transactionExecute }));
+  return db;
 }
 
 const ACK = (entitlementId: string, result: 'Success' | 'Ignored') => ({
@@ -56,6 +63,10 @@ const ACK = (entitlementId: string, result: 'Success' | 'Ignored') => ({
   ],
 });
 
+function makeUser(id: number): RequestUser {
+  return { id, settings: { timezone: 'UTC' } } as RequestUser;
+}
+
 describe('KoboReadingStateService', () => {
   const bookAccessService = { assertBookAccessible: vi.fn() };
   const userBookStatusService = { autoUpdate: vi.fn() };
@@ -63,6 +74,8 @@ describe('KoboReadingStateService', () => {
   const progressBridge = { koboBookmarkToCanonical: vi.fn(), cfiToKoboBookmark: vi.fn() };
   const settingsService = { getSettings: vi.fn() };
   const achievementEvents = { emit: vi.fn() };
+  const analyticsResolver = { resolveBookFileId: vi.fn() };
+  const readingSessionRepository = { saveSessionInTransaction: vi.fn() };
 
   function makeService(db: ReturnType<typeof makeDb>) {
     return new KoboReadingStateService(
@@ -73,6 +86,8 @@ describe('KoboReadingStateService', () => {
       progressBridge as never,
       settingsService as never,
       achievementEvents as never,
+      analyticsResolver as never,
+      readingSessionRepository as never,
     );
   }
 
@@ -83,6 +98,8 @@ describe('KoboReadingStateService', () => {
     progressBridge.koboBookmarkToCanonical.mockResolvedValue(null);
     progressBridge.cfiToKoboBookmark.mockResolvedValue(null);
     settingsService.getSettings.mockResolvedValue({ twoWayProgressSync: false });
+    analyticsResolver.resolveBookFileId.mockResolvedValue({ kind: 'skipped', reason: 'no_epub_file' });
+    readingSessionRepository.saveSessionInTransaction.mockResolvedValue({ kind: 'skipped', reason: 'book_file_not_found' });
     bookIdentityService.ensureForBook.mockImplementation((_userId: number, bookId: number) => ({
       bookId,
       entitlementId: `entitlement-${bookId}`,
@@ -95,7 +112,7 @@ describe('KoboReadingStateService', () => {
     const db = makeDb();
     db.query.books.findFirst.mockResolvedValue(null);
 
-    await expect(makeService(db).upsertState(7, 99, {}, 1, 99, false, 70)).resolves.toEqual(ACK('99', 'Ignored'));
+    await expect(makeService(db).upsertState(makeUser(7), 99, {}, 1, 99, false, 70)).resolves.toEqual(ACK('99', 'Ignored'));
     expect(userBookStatusService.autoUpdate).not.toHaveBeenCalled();
     expect(bookAccessService.assertBookAccessible).not.toHaveBeenCalled();
   });
@@ -111,7 +128,15 @@ describe('KoboReadingStateService', () => {
     db.query.koboReadingStates.findFirst.mockResolvedValue(null);
 
     await expect(
-      makeService(db).upsertState(3, 12, { CurrentBookmark: { LastModified: '2026-01-02T00:00:00.000Z', ProgressPercent: 42 } }, 1, 99, false, 30),
+      makeService(db).upsertState(
+        makeUser(3),
+        12,
+        { CurrentBookmark: { LastModified: '2026-01-02T00:00:00.000Z', ProgressPercent: 42 } },
+        1,
+        99,
+        false,
+        30,
+      ),
     ).resolves.toEqual(ACK('entitlement-12', 'Success'));
   });
 
@@ -121,7 +146,15 @@ describe('KoboReadingStateService', () => {
     db.query.books.findFirst.mockResolvedValue({ id: 12 });
     db.query.koboReadingStates.findFirst.mockResolvedValue(null);
 
-    await makeService(db).upsertState(3, 12, { CurrentBookmark: { LastModified: '2026-01-02T00:00:00.000Z', ProgressPercent: 42 } }, 1, 99, true, 30);
+    await makeService(db).upsertState(
+      makeUser(3),
+      12,
+      { CurrentBookmark: { LastModified: '2026-01-02T00:00:00.000Z', ProgressPercent: 42 } },
+      1,
+      99,
+      true,
+      30,
+    );
 
     expect(db.query.koboReadingStates.findFirst).toHaveBeenCalledTimes(1);
     expect(settingsService.getSettings).not.toHaveBeenCalled();
@@ -140,7 +173,7 @@ describe('KoboReadingStateService', () => {
     });
 
     const result = await makeService(db).upsertState(
-      3,
+      makeUser(3),
       12,
       {
         LastModified: '2026-01-03T00:00:00.000Z',
@@ -181,7 +214,7 @@ describe('KoboReadingStateService', () => {
     });
 
     await makeService(db).upsertState(
-      3,
+      makeUser(3),
       12,
       {
         LastModified: '2026-06-11T15:49:20Z',
@@ -238,7 +271,7 @@ describe('KoboReadingStateService', () => {
     });
 
     await makeService(db).upsertState(
-      3,
+      makeUser(3),
       12,
       {
         LastModified: '2026-01-02T00:00:00.000Z',
@@ -277,7 +310,7 @@ describe('KoboReadingStateService', () => {
     });
 
     await makeService(db).upsertState(
-      3,
+      makeUser(3),
       12,
       {
         LastModified: '2026-01-01T00:00:00.000Z',
@@ -309,7 +342,7 @@ describe('KoboReadingStateService', () => {
     db.query.koboReadingStates.findFirst.mockResolvedValue(null);
 
     await makeService(db).upsertState(
-      1,
+      makeUser(1),
       5,
       {
         CurrentBookmark: {
@@ -357,7 +390,7 @@ describe('KoboReadingStateService', () => {
     db.query.koboReadingStates.findFirst.mockResolvedValue(null);
 
     await makeService(db).upsertState(
-      1,
+      makeUser(1),
       5,
       { CurrentBookmark: { LastModified: '2026-01-01T00:00:00Z', ContentSourceProgressPercent: 75 } },
       1,
@@ -383,7 +416,7 @@ describe('KoboReadingStateService', () => {
     db.query.koboReadingStates.findFirst.mockResolvedValue(null);
 
     await makeService(db).upsertState(
-      1,
+      makeUser(1),
       5,
       {
         CurrentBookmark: {
@@ -436,7 +469,15 @@ describe('KoboReadingStateService', () => {
     userBookStatusService.autoUpdate.mockRejectedValueOnce(new Error('status update failed'));
 
     await expect(
-      makeService(db).upsertState(1, 5, { CurrentBookmark: { LastModified: '2026-01-01T00:00:00Z', ProgressPercent: 42.5 } }, 1, 99, false, 77),
+      makeService(db).upsertState(
+        makeUser(1),
+        5,
+        { CurrentBookmark: { LastModified: '2026-01-01T00:00:00Z', ProgressPercent: 42.5 } },
+        1,
+        99,
+        false,
+        77,
+      ),
     ).resolves.toEqual(ACK('entitlement-5', 'Success'));
 
     expect(userBookStatusService.autoUpdate).toHaveBeenCalledWith(
@@ -465,7 +506,15 @@ describe('KoboReadingStateService', () => {
     db.query.books.findFirst.mockResolvedValue({ id: 6 });
     db.query.koboReadingStates.findFirst.mockResolvedValue(null);
 
-    await makeService(db).upsertState(1, 6, { CurrentBookmark: { LastModified: '2026-01-01T00:00:00.000Z', ProgressPercent: 60 } }, 1, 99, true, 77);
+    await makeService(db).upsertState(
+      makeUser(1),
+      6,
+      { CurrentBookmark: { LastModified: '2026-01-01T00:00:00.000Z', ProgressPercent: 60 } },
+      1,
+      99,
+      true,
+      77,
+    );
 
     expect(db.insert).toHaveBeenCalledTimes(1);
   });
@@ -477,9 +526,171 @@ describe('KoboReadingStateService', () => {
     db.query.books.findFirst.mockResolvedValue({ id: 7 });
     db.query.koboReadingStates.findFirst.mockResolvedValue(null);
 
-    await makeService(db).upsertState(2, 7, { Statistics: { LastModified: '2026-01-01T00:00:00Z' } }, 1, 99, false, 77);
+    await makeService(db).upsertState(makeUser(2), 7, { Statistics: { LastModified: '2026-01-01T00:00:00Z' } }, 1, 99, false, 77);
 
     expect(userBookStatusService.autoUpdate).not.toHaveBeenCalled();
+  });
+
+  it('uses the first cumulative reading-time value as a baseline', async () => {
+    const db = makeDb();
+    db.insert.mockReturnValue(makeInsertChain());
+    db.query.books.findFirst.mockResolvedValue({ id: 7 });
+    db.query.koboReadingStates.findFirst.mockResolvedValue(null);
+
+    await makeService(db).upsertState(
+      makeUser(2),
+      7,
+      { Statistics: { LastModified: '2026-08-21T12:00:00Z', SpentReadingMinutes: 860 } },
+      1,
+      99,
+      false,
+      77,
+    );
+
+    expect(analyticsResolver.resolveBookFileId).toHaveBeenCalledWith(2, 77, 7);
+    expect(readingSessionRepository.saveSessionInTransaction).not.toHaveBeenCalled();
+  });
+
+  it('records a session for an increase in cumulative reading time', async () => {
+    const db = makeDb();
+    const stateInsert = makeInsertChain();
+    const user = makeUser(2);
+    db.insert.mockReturnValue(stateInsert);
+    db.query.books.findFirst.mockResolvedValue({ id: 7 });
+    db.query.koboReadingStates.findFirst.mockResolvedValue({
+      lastModifiedKobo: '2026-08-21T11:58:00Z',
+      priorityTimestamp: '2026-08-21T11:58:00Z',
+      currentBookmark: { LastModified: '2026-08-21T11:58:00Z', ProgressPercent: 29 },
+      statistics: { LastModified: '2026-08-21T11:58:00Z', SpentReadingMinutes: 860 },
+      statusInfo: null,
+    });
+    analyticsResolver.resolveBookFileId.mockResolvedValue({ kind: 'resolved', bookFileId: 53 });
+    readingSessionRepository.saveSessionInTransaction.mockResolvedValue({ kind: 'saved' });
+
+    await makeService(db).upsertState(
+      user,
+      7,
+      {
+        LastModified: '2026-08-21T12:00:00Z',
+        CurrentBookmark: { LastModified: '2026-08-21T12:00:00Z', ProgressPercent: 30 },
+        Statistics: { LastModified: '2026-08-21T12:00:00Z', SpentReadingMinutes: 862 },
+      },
+      1,
+      99,
+      false,
+      77,
+    );
+
+    expect(analyticsResolver.resolveBookFileId).toHaveBeenCalledWith(2, 77, 7);
+    expect(readingSessionRepository.saveSessionInTransaction).toHaveBeenCalledWith(
+      expect.anything(),
+      2,
+      53,
+      expect.stringMatching(/^kobo-state:[a-f0-9]{40}$/),
+      new Date('2026-08-21T11:58:00.000Z'),
+      new Date('2026-08-21T12:00:00.000Z'),
+      120,
+      1,
+      30,
+      'kobo',
+      'UTC',
+    );
+    expect(analyticsResolver.resolveBookFileId.mock.invocationCallOrder[0]).toBeLessThan(db.transaction.mock.invocationCallOrder[0]);
+    expect(readingSessionRepository.saveSessionInTransaction.mock.invocationCallOrder[0]).toBeLessThan(
+      stateInsert.values.mock.invocationCallOrder[0],
+    );
+    expect(stateInsert.values.mock.invocationCallOrder[0]).toBeLessThan(achievementEvents.emit.mock.invocationCallOrder[0]);
+    expect(achievementEvents.emit).toHaveBeenCalledWith(
+      ACHIEVEMENT_EVENT_READING_SESSION_SAVED,
+      expect.objectContaining({ userId: 2, bookFileId: 53, durationSeconds: 120, progressDelta: 1, endProgress: 30, timezone: 'UTC' }),
+    );
+  });
+
+  it('serializes concurrent cumulative updates for the same user and book', async () => {
+    const db = makeDb();
+    const user = makeUser(2);
+    let storedState: Record<string, unknown> = {
+      lastModifiedKobo: '2026-08-21T11:58:00Z',
+      priorityTimestamp: '2026-08-21T11:58:00Z',
+      currentBookmark: null,
+      statistics: { LastModified: '2026-08-21T11:58:00Z', SpentReadingMinutes: 860 },
+      statusInfo: null,
+    };
+    let lockTail = Promise.resolve();
+
+    db.query.books.findFirst.mockResolvedValue({ id: 7 });
+    db.query.koboReadingStates.findFirst.mockImplementation(() => storedState);
+    db.insert.mockImplementation(() => ({
+      values: vi.fn((values: Record<string, unknown>) => ({
+        onConflictDoUpdate: vi.fn(() => {
+          storedState = values;
+        }),
+      })),
+    }));
+    db.transaction.mockImplementation(async (callback: (tx: typeof db) => Promise<unknown>) => {
+      let releaseLock: (() => void) | undefined;
+      const execute = vi.fn(async (statement: unknown) => {
+        db.transactionExecute(statement);
+        const previous = lockTail;
+        lockTail = new Promise<void>((resolve) => {
+          releaseLock = resolve;
+        });
+        await previous;
+      });
+      try {
+        return await callback({ ...db, execute });
+      } finally {
+        releaseLock?.();
+      }
+    });
+    analyticsResolver.resolveBookFileId.mockResolvedValue({ kind: 'resolved', bookFileId: 53 });
+    readingSessionRepository.saveSessionInTransaction.mockResolvedValue({ kind: 'saved' });
+
+    await Promise.all([
+      makeService(db).upsertState(user, 7, { Statistics: { LastModified: '2026-08-21T12:00:00Z', SpentReadingMinutes: 862 } }, 1, 99, false, 77),
+      makeService(db).upsertState(user, 7, { Statistics: { LastModified: '2026-08-21T12:02:00Z', SpentReadingMinutes: 864 } }, 1, 99, false, 77),
+    ]);
+
+    expect(readingSessionRepository.saveSessionInTransaction.mock.calls.map((call) => call[6])).toEqual([120, 120]);
+    expect(storedState.statistics).toEqual(expect.objectContaining({ SpentReadingMinutes: 864 }));
+    const dialect = new PgDialect();
+    const locks = db.transactionExecute.mock.calls.map(([statement]) => dialect.sqlToQuery(statement));
+    expect(locks).toEqual([
+      { sql: 'select pg_advisory_xact_lock($1::int, $2::int)', params: [-2, 7], typings: ['none', 'none'] },
+      { sql: 'select pg_advisory_xact_lock($1::int, $2::int)', params: [-2, 7], typings: ['none', 'none'] },
+    ]);
+  });
+
+  it('does not record time when the cumulative counter resets', async () => {
+    const db = makeDb();
+    db.insert.mockReturnValue(makeInsertChain());
+    db.query.books.findFirst.mockResolvedValue({ id: 7 });
+    db.query.koboReadingStates.findFirst.mockResolvedValue({
+      statistics: { LastModified: '2026-08-21T11:58:00Z', SpentReadingMinutes: 860 },
+    });
+
+    await makeService(db).upsertState(
+      makeUser(2),
+      7,
+      { Statistics: { LastModified: '2026-08-21T12:00:00Z', SpentReadingMinutes: 0 } },
+      1,
+      99,
+      false,
+      77,
+    );
+
+    expect(readingSessionRepository.saveSessionInTransaction).not.toHaveBeenCalled();
+  });
+
+  it('reports whether cumulative Kobo statistics are available for analytics reconciliation', async () => {
+    const db = makeDb();
+    db.query.koboReadingStates.findFirst
+      .mockResolvedValueOnce({ statistics: { SpentReadingMinutes: 0 } })
+      .mockResolvedValueOnce({ statistics: { SpentReadingMinutes: '0' } });
+    const service = makeService(db);
+
+    await expect(service.hasCumulativeStatistics(2, 7)).resolves.toBe(true);
+    await expect(service.hasCumulativeStatistics(2, 7)).resolves.toBe(false);
   });
 
   it('getRawState returns null when absent and maps persisted fields when present', async () => {

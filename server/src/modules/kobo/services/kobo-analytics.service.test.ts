@@ -8,11 +8,18 @@ describe('KoboAnalyticsService', () => {
   const resolver = { resolveBookFileId: vi.fn() };
   const readingSessionService = { save: vi.fn() };
   const bookService = { bulkSetRating: vi.fn() };
+  const readingStateService = { hasCumulativeStatistics: vi.fn() };
   const user = { id: 7 } as never;
   const device = { deviceId: 2, deviceToken: 'tok', userId: 7 } as never;
 
   function makeService() {
-    return new KoboAnalyticsService(bookIdentityService as never, resolver as never, readingSessionService as never, bookService as never);
+    return new KoboAnalyticsService(
+      bookIdentityService as never,
+      resolver as never,
+      readingSessionService as never,
+      bookService as never,
+      readingStateService as never,
+    );
   }
 
   beforeEach(() => {
@@ -23,6 +30,7 @@ describe('KoboAnalyticsService', () => {
     resolver.resolveBookFileId.mockResolvedValue({ kind: 'resolved', bookFileId: 100 });
     readingSessionService.save.mockResolvedValue(undefined);
     bookService.bulkSetRating.mockResolvedValue(undefined);
+    readingStateService.hasCumulativeStatistics.mockResolvedValue(false);
   });
 
   it('maps LeaveContent to reading sessions (duration minimum enforced in ReadingSessionService.save)', async () => {
@@ -90,6 +98,29 @@ describe('KoboAnalyticsService', () => {
       user,
       'kobo',
     );
+  });
+  it('does not duplicate sessions once cumulative state statistics are authoritative', async () => {
+    readingStateService.hasCumulativeStatistics.mockResolvedValue(true);
+
+    await makeService().ingest(
+      {
+        Events: [
+          {
+            Id: 'already-counted-by-state',
+            EventType: 'LeaveContent',
+            Timestamp: '2026-06-01T00:00:20Z',
+            Metrics: { SecondsRead: 20 },
+            Attributes: { volumeid: '1', progress: '5' },
+          },
+        ],
+      },
+      user,
+      device,
+    );
+
+    expect(readingStateService.hasCumulativeStatistics).toHaveBeenCalledWith(7, 1);
+    expect(resolver.resolveBookFileId).not.toHaveBeenCalled();
+    expect(readingSessionService.save).not.toHaveBeenCalled();
   });
 
   it('tags Kobo reading sessions with the kobo source', async () => {
