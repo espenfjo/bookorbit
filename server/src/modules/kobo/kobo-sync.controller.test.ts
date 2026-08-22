@@ -640,7 +640,7 @@ describe('KoboSyncController', () => {
     );
 
     expect(readingStateService.upsertState).toHaveBeenCalledWith(
-      8,
+      expect.objectContaining({ id: 8 }),
       77,
       { EntitlementId: '77', CurrentBookmark: { ProgressPercent: 56 } },
       1,
@@ -690,7 +690,7 @@ describe('KoboSyncController', () => {
     );
 
     expect(bookIdentityService.resolveBookIdByEntitlementId).toHaveBeenCalledWith(8, entitlementId);
-    expect(readingStateService.upsertState).toHaveBeenCalledWith(8, 77, state, 1, 99, true, 77);
+    expect(readingStateService.upsertState).toHaveBeenCalledWith(expect.objectContaining({ id: 8 }), 77, state, 1, 99, true, 77);
     expect(proxyService.forward).not.toHaveBeenCalled();
     expect(reply.send).toHaveBeenCalledWith(STATE_UPDATE_ACK);
   });

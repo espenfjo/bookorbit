@@ -1,24 +1,43 @@
 import { isDeepStrictEqual } from 'node:util';
+import { createHash } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 
 import { DB } from '../../../db';
 import * as schema from '../../../db/schema';
+import type { RequestUser } from '../../../common/types/request-user';
 import { UserBookStatusService } from '../../user-book-status/user-book-status.service';
-import { AchievementEventsService, ACHIEVEMENT_EVENT_BOOK_PROGRESS_CHANGED } from '../../achievement/achievement-events.service';
+import {
+  AchievementEventsService,
+  ACHIEVEMENT_EVENT_BOOK_PROGRESS_CHANGED,
+  ACHIEVEMENT_EVENT_READING_SESSION_SAVED,
+} from '../../achievement/achievement-events.service';
+import { ReadingSessionRepository, type ReadingSessionTransaction } from '../../reading-session/reading-session.repository';
 import { KoboBookAccessService } from './kobo-book-access.service';
+import { KoboAnalyticsResolverService, type KoboAnalyticsResolveResult } from './kobo-analytics-resolver.service';
 import { KoboBookIdentityService } from './kobo-book-identity.service';
 import { KoboProgressBridgeService } from './kobo-progress-bridge.service';
 import { KoboSettingsService } from './kobo-settings.service';
 import { advanceIsoTimestamp, maxIsoTimestamp } from '../../../common/utils/iso-timestamp.utils';
 import { sanitizeLogValue } from '../../../common/utils/log-sanitize.utils';
+import { resolveTimeZone } from '../../../common/utils/timezone.utils';
 
 type Db = NodePgDatabase<typeof schema>;
 type JsonObj = Record<string, unknown>;
 const PROGRESS_EPSILON = 0.0001;
 
 type KoboSectionResult = { Result: 'Success' | 'Ignored' };
+type SavedStatisticsSession = {
+  userId: number;
+  bookFileId: number;
+  durationSeconds: number;
+  startedAt: Date;
+  endedAt: Date;
+  progressDelta: number | null;
+  endProgress: number | null;
+  timezone: string;
+};
 
 /** Acknowledgement envelope the device expects from `PUT /v1/library/{id}/state`. */
 export interface KoboStateUpdateResponse {
@@ -76,10 +95,12 @@ export class KoboReadingStateService {
     private readonly progressBridge: KoboProgressBridgeService,
     private readonly settingsService: KoboSettingsService,
     private readonly achievementEvents: AchievementEventsService,
+    private readonly analyticsResolver: KoboAnalyticsResolverService,
+    private readonly readingSessionRepository: ReadingSessionRepository,
   ) {}
 
   async upsertState(
-    userId: number,
+    user: RequestUser,
     bookId: number,
     payload: Record<string, unknown>,
     readingThreshold: number,
@@ -87,6 +108,7 @@ export class KoboReadingStateService {
     twoWayProgressSync: boolean,
     sourceDeviceId: number,
   ): Promise<KoboStateUpdateResponse> {
+    const userId = user.id;
     const now = new Date().toISOString();
 
     const book = await this.db.query.books.findFirst({
@@ -103,64 +125,112 @@ export class KoboReadingStateService {
     const created = (payload.Created as string | undefined) ?? now;
     const lastModified = (payload.LastModified as string | undefined) ?? now;
     const priorityTimestamp = (payload.PriorityTimestamp as string | undefined) ?? lastModified;
-
     const incomingBookmark = (payload.CurrentBookmark as JsonObj | undefined) ?? null;
     const incomingStats = (payload.Statistics as JsonObj | undefined) ?? null;
     const incomingStatus = (payload.StatusInfo as JsonObj | undefined) ?? null;
+    const statisticsResolution =
+      this.extractSpentReadingMinutes(incomingStats) !== null ? await this.analyticsResolver.resolveBookFileId(userId, sourceDeviceId, bookId) : null;
+    const timeZone = resolveTimeZone(user.settings.timezone, 'UTC');
 
-    const existing = await this.db.query.koboReadingStates.findFirst({
-      where: and(eq(schema.koboReadingStates.userId, userId), eq(schema.koboReadingStates.bookId, bookId)),
-    });
+    const {
+      mergedBookmark,
+      mergedPercent,
+      bookmarkChanged,
+      statusChanged,
+      stateChanged,
+      strongRereadEvidence,
+      effectiveLastModified,
+      savedStatisticsSession,
+    } = await this.db.transaction(async (tx) => {
+      // Negative user IDs keep this lock namespace disjoint from positive user/library
+      // keys used by reading-session daily-stat transactions called below.
+      await tx.execute(sql`select pg_advisory_xact_lock(${-userId}::int, ${bookId}::int)`);
 
-    const previousBookmark = this.asJsonObj(existing?.currentBookmark ?? null);
-    const previousStatus = this.asJsonObj(existing?.statusInfo ?? null);
-    const previousPercent = this.extractPercent(previousBookmark);
-    const previousTimesStarted = typeof previousStatus?.TimesStartedReading === 'number' ? previousStatus.TimesStartedReading : null;
+      const existing = await tx.query.koboReadingStates.findFirst({
+        where: and(eq(schema.koboReadingStates.userId, userId), eq(schema.koboReadingStates.bookId, bookId)),
+      });
 
-    const mergedBookmark = mergeSubObject(incomingBookmark, existing?.currentBookmark as JsonObj | null);
-    const mergedStats = mergeSubObject(incomingStats, existing?.statistics as JsonObj | null);
-    const mergedStatus = mergeSubObject(incomingStatus, existing?.statusInfo as JsonObj | null);
-    const bookmarkChanged = !isDeepStrictEqual(mergedBookmark, previousBookmark);
-    const statisticsChanged = !isDeepStrictEqual(mergedStats, this.asJsonObj(existing?.statistics ?? null));
-    const statusChanged = !isDeepStrictEqual(mergedStatus, previousStatus);
-    const stateChanged = bookmarkChanged || statisticsChanged || statusChanged;
+      const previousBookmark = this.asJsonObj(existing?.currentBookmark ?? null);
+      const previousStats = this.asJsonObj(existing?.statistics ?? null);
+      const previousStatus = this.asJsonObj(existing?.statusInfo ?? null);
+      const previousPercent = this.extractPercent(previousBookmark);
+      const previousTimesStarted = typeof previousStatus?.TimesStartedReading === 'number' ? previousStatus.TimesStartedReading : null;
 
-    const mergedPercent = this.extractPercent(mergedBookmark);
-    const mergedTimesStarted = typeof mergedStatus?.TimesStartedReading === 'number' ? mergedStatus.TimesStartedReading : null;
-    const strongRereadEvidence =
-      (mergedStatus?.Status === 'Reading' && previousStatus?.Status !== 'Reading') ||
-      (mergedTimesStarted !== null && previousTimesStarted !== null && mergedTimesStarted > previousTimesStarted) ||
-      (mergedPercent !== null && previousPercent !== null && previousPercent - mergedPercent >= 10);
+      const mergedBookmark = mergeSubObject(incomingBookmark, existing?.currentBookmark as JsonObj | null);
+      const mergedStats = mergeSubObject(incomingStats, existing?.statistics as JsonObj | null);
+      const mergedStatus = mergeSubObject(incomingStatus, existing?.statusInfo as JsonObj | null);
+      const bookmarkChanged = !isDeepStrictEqual(mergedBookmark, previousBookmark);
+      const statisticsChanged = !isDeepStrictEqual(mergedStats, previousStats);
+      const statusChanged = !isDeepStrictEqual(mergedStatus, previousStatus);
+      const stateChanged = bookmarkChanged || statisticsChanged || statusChanged;
 
-    const bookmarkModified = typeof mergedBookmark?.LastModified === 'string' ? mergedBookmark.LastModified : undefined;
-    const effectiveLastModified = maxIsoTimestamp(lastModified, existing?.lastModifiedKobo, bookmarkModified) ?? lastModified;
-    const effectivePriority = maxIsoTimestamp(priorityTimestamp, existing?.priorityTimestamp, bookmarkModified) ?? priorityTimestamp;
+      const mergedPercent = this.extractPercent(mergedBookmark);
+      const mergedTimesStarted = typeof mergedStatus?.TimesStartedReading === 'number' ? mergedStatus.TimesStartedReading : null;
+      const strongRereadEvidence =
+        (mergedStatus?.Status === 'Reading' && previousStatus?.Status !== 'Reading') ||
+        (mergedTimesStarted !== null && previousTimesStarted !== null && mergedTimesStarted > previousTimesStarted) ||
+        (mergedPercent !== null && previousPercent !== null && previousPercent - mergedPercent >= 10);
 
-    await this.db
-      .insert(schema.koboReadingStates)
-      .values({
-        userId,
-        bookId,
-        entitlementId,
-        createdAtKobo: created,
-        lastModifiedKobo: effectiveLastModified,
-        priorityTimestamp: effectivePriority,
-        currentBookmark: mergedBookmark,
-        statistics: mergedStats,
-        statusInfo: mergedStatus,
-        updatedAt: new Date(),
-      })
-      .onConflictDoUpdate({
-        target: [schema.koboReadingStates.userId, schema.koboReadingStates.bookId],
-        set: {
+      const bookmarkModified = typeof mergedBookmark?.LastModified === 'string' ? mergedBookmark.LastModified : undefined;
+      const effectiveLastModified = maxIsoTimestamp(lastModified, existing?.lastModifiedKobo, bookmarkModified) ?? lastModified;
+      const effectivePriority = maxIsoTimestamp(priorityTimestamp, existing?.priorityTimestamp, bookmarkModified) ?? priorityTimestamp;
+
+      const savedStatisticsSession = statisticsChanged
+        ? await this.recordReadingSessionFromStatistics(
+            tx,
+            user,
+            bookId,
+            statisticsResolution,
+            previousStats,
+            mergedStats,
+            previousPercent,
+            mergedPercent,
+            effectiveLastModified,
+            timeZone,
+          )
+        : null;
+
+      await tx
+        .insert(schema.koboReadingStates)
+        .values({
+          userId,
+          bookId,
+          entitlementId,
+          createdAtKobo: created,
           lastModifiedKobo: effectiveLastModified,
           priorityTimestamp: effectivePriority,
-          currentBookmark: sql`excluded.current_bookmark`,
-          statistics: sql`excluded.statistics`,
-          statusInfo: sql`excluded.status_info`,
-          updatedAt: sql`now()`,
-        },
-      });
+          currentBookmark: mergedBookmark,
+          statistics: mergedStats,
+          statusInfo: mergedStatus,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: [schema.koboReadingStates.userId, schema.koboReadingStates.bookId],
+          set: {
+            lastModifiedKobo: effectiveLastModified,
+            priorityTimestamp: effectivePriority,
+            currentBookmark: sql`excluded.current_bookmark`,
+            statistics: sql`excluded.statistics`,
+            statusInfo: sql`excluded.status_info`,
+            updatedAt: sql`now()`,
+          },
+        });
+
+      return {
+        mergedBookmark,
+        mergedPercent,
+        bookmarkChanged,
+        statusChanged,
+        stateChanged,
+        strongRereadEvidence,
+        effectiveLastModified,
+        savedStatisticsSession,
+      };
+    });
+
+    if (savedStatisticsSession) {
+      this.achievementEvents.emit(ACHIEVEMENT_EVENT_READING_SESSION_SAVED, savedStatisticsSession);
+    }
 
     if (bookmarkChanged && mergedPercent !== null) {
       const locationSource = this.extractKoboLocationSource(mergedBookmark);
@@ -208,6 +278,86 @@ export class KoboReadingStateService {
     }
 
     return buildStateUpdateResponse(entitlementId, 'Success');
+  }
+
+  async hasCumulativeStatistics(userId: number, bookId: number): Promise<boolean> {
+    const state = await this.db.query.koboReadingStates.findFirst({
+      where: and(eq(schema.koboReadingStates.userId, userId), eq(schema.koboReadingStates.bookId, bookId)),
+      columns: { statistics: true },
+    });
+    return this.extractSpentReadingMinutes(this.asJsonObj(state?.statistics ?? null)) !== null;
+  }
+
+  private async recordReadingSessionFromStatistics(
+    tx: ReadingSessionTransaction,
+    user: RequestUser,
+    bookId: number,
+    resolved: KoboAnalyticsResolveResult | null,
+    previousStats: JsonObj | null,
+    mergedStats: JsonObj | null,
+    previousPercent: number | null,
+    mergedPercent: number | null,
+    fallbackTimestamp: string,
+    timeZone: string,
+  ): Promise<SavedStatisticsSession | null> {
+    const previousMinutes = this.extractSpentReadingMinutes(previousStats);
+    const currentMinutes = this.extractSpentReadingMinutes(mergedStats);
+    if (previousMinutes === null || currentMinutes === null || currentMinutes <= previousMinutes) return null;
+
+    const durationSeconds = Math.floor((currentMinutes - previousMinutes) * 60);
+    if (!Number.isSafeInteger(durationSeconds) || durationSeconds <= 0) return null;
+
+    if (!resolved || resolved.kind !== 'resolved') {
+      this.logger.log(`[kobo.reading_state_session] [skip] bookId=${bookId} userId=${user.id} reason=${resolved?.reason ?? 'no_statistics_file'}`);
+      return null;
+    }
+
+    const endedAt = this.resolveStatisticsTimestamp(mergedStats, fallbackTimestamp);
+    const startedAt = new Date(endedAt.getTime() - durationSeconds * 1000);
+    if (Number.isNaN(startedAt.getTime())) return null;
+    const progressDelta = previousPercent !== null && mergedPercent !== null ? Math.round((mergedPercent - previousPercent) * 100) / 100 : null;
+    const sessionHash = createHash('sha256').update(`${bookId}:${currentMinutes}:${endedAt.toISOString()}`).digest('hex').slice(0, 40);
+
+    const result = await this.readingSessionRepository.saveSessionInTransaction(
+      tx,
+      user.id,
+      resolved.bookFileId,
+      `kobo-state:${sessionHash}`,
+      startedAt,
+      endedAt,
+      durationSeconds,
+      progressDelta,
+      mergedPercent,
+      'kobo',
+      timeZone,
+    );
+    if (result.kind !== 'saved') return null;
+
+    return {
+      userId: user.id,
+      bookFileId: resolved.bookFileId,
+      durationSeconds,
+      startedAt,
+      endedAt,
+      progressDelta,
+      endProgress: mergedPercent,
+      timezone: timeZone,
+    };
+  }
+
+  private extractSpentReadingMinutes(statistics: JsonObj | null): number | null {
+    const value = statistics?.SpentReadingMinutes;
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+  }
+
+  private resolveStatisticsTimestamp(statistics: JsonObj | null, fallback: string): Date {
+    const now = new Date();
+    for (const candidate of [statistics?.LastModified, fallback]) {
+      if (typeof candidate !== 'string') continue;
+      const parsed = new Date(candidate);
+      if (!Number.isNaN(parsed.getTime())) return parsed.getTime() <= now.getTime() ? parsed : now;
+    }
+    return now;
   }
 
   private async autoUpdateReadStatus(

@@ -23,7 +23,8 @@ import * as schema from '../../db/schema';
 import { bookFiles, books, readingSessions, userReadingDailyStats } from '../../db/schema';
 
 type Db = NodePgDatabase<typeof schema>;
-type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
+export type ReadingSessionTransaction = Parameters<Parameters<Db['transaction']>[0]>[0];
+type Tx = ReadingSessionTransaction;
 
 const MIN_READING_SESSION_SECONDS = 10;
 
@@ -68,46 +69,119 @@ export class ReadingSessionRepository {
       return { kind: 'skipped', reason: 'duration_below_minimum' };
     }
 
-    const [fileRow] = await this.db
+    const fileContext = await this.findFileContext(this.db, bookFileId);
+    if (!fileContext) return { kind: 'skipped', reason: 'book_file_not_found' };
+
+    return this.db.transaction((tx) =>
+      this.insertSession(
+        tx,
+        fileContext,
+        userId,
+        bookFileId,
+        sessionId,
+        startedAt,
+        endedAt,
+        durationSeconds,
+        progressDelta,
+        endProgress,
+        source,
+        timeZone,
+      ),
+    );
+  }
+
+  async saveSessionInTransaction(
+    tx: ReadingSessionTransaction,
+    userId: number,
+    bookFileId: number,
+    sessionId: string,
+    startedAt: Date,
+    endedAt: Date,
+    durationSeconds: number,
+    progressDelta: number | null,
+    endProgress: number | null,
+    source: ReadingSessionSource = 'web',
+    timeZone = 'UTC',
+  ): Promise<SaveReadingSessionResult> {
+    if (durationSeconds < MIN_READING_SESSION_SECONDS) {
+      return { kind: 'skipped', reason: 'duration_below_minimum' };
+    }
+
+    const fileContext = await this.findFileContext(tx, bookFileId);
+    if (!fileContext) return { kind: 'skipped', reason: 'book_file_not_found' };
+
+    return this.insertSession(
+      tx,
+      fileContext,
+      userId,
+      bookFileId,
+      sessionId,
+      startedAt,
+      endedAt,
+      durationSeconds,
+      progressDelta,
+      endProgress,
+      source,
+      timeZone,
+    );
+  }
+
+  private async findFileContext(executor: Db | ReadingSessionTransaction, bookFileId: number): Promise<{ bookId: number; libraryId: number } | null> {
+    const [fileRow] = await executor
       .select({ bookId: books.id, libraryId: books.libraryId })
       .from(bookFiles)
       .innerJoin(books, eq(books.id, bookFiles.bookId))
       .where(eq(bookFiles.id, bookFileId))
       .limit(1);
+    return fileRow ?? null;
+  }
 
-    if (!fileRow) {
-      return { kind: 'skipped', reason: 'book_file_not_found' };
+  private async insertSession(
+    tx: ReadingSessionTransaction,
+    fileContext: { bookId: number; libraryId: number },
+    userId: number,
+    bookFileId: number,
+    sessionId: string,
+    startedAt: Date,
+    endedAt: Date,
+    durationSeconds: number,
+    progressDelta: number | null,
+    endProgress: number | null,
+    source: ReadingSessionSource,
+    timeZone: string,
+  ): Promise<SaveReadingSessionResult> {
+    const inserted = await tx
+      .insert(readingSessions)
+      .values({
+        userId,
+        bookFileId,
+        bookId: fileContext.bookId,
+        attemptId: sql`(select id from reading_attempts where user_id = ${userId} and book_id = ${fileContext.bookId} and outcome is null and deleted_at is null limit 1)`,
+        sessionId,
+        source,
+        startedAt,
+        endedAt,
+        durationSeconds,
+        progressDelta,
+        endProgress,
+      })
+      .onConflictDoNothing({ target: [readingSessions.userId, readingSessions.sessionId] })
+      .returning({ id: readingSessions.id });
+
+    if (inserted.length === 0) {
+      return { kind: 'skipped', reason: 'duplicate_session_id' };
     }
 
-    const { bookId, libraryId } = fileRow;
-
-    return this.db.transaction(async (tx): Promise<SaveReadingSessionResult> => {
-      const inserted = await tx
-        .insert(readingSessions)
-        .values({
-          userId,
-          bookFileId,
-          bookId,
-          attemptId: sql`(select id from reading_attempts where user_id = ${userId} and book_id = ${bookId} and outcome is null and deleted_at is null limit 1)`,
-          sessionId,
-          source,
-          startedAt,
-          endedAt,
-          durationSeconds,
-          progressDelta,
-          endProgress,
-        })
-        .onConflictDoNothing({ target: [readingSessions.userId, readingSessions.sessionId] })
-        .returning({ id: readingSessions.id });
-
-      if (inserted.length === 0) {
-        return { kind: 'skipped', reason: 'duplicate_session_id' };
-      }
-
-      await this.upsertDailyStats(tx, { userId, libraryId, startedAt, endedAt, durationSeconds, progressDelta, timeZone });
-
-      return { kind: 'saved' };
+    await this.upsertDailyStats(tx, {
+      userId,
+      libraryId: fileContext.libraryId,
+      startedAt,
+      endedAt,
+      durationSeconds,
+      progressDelta,
+      timeZone,
     });
+    return { kind: 'saved' };
   }
 
   async insertManualSession(params: InsertManualSessionParams): Promise<{ id: number }> {

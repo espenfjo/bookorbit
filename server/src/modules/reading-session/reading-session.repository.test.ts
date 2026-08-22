@@ -21,6 +21,7 @@ function makeDbHarness(options?: { fileRow?: { bookId: number; libraryId: number
   const dailyValues = vi.fn().mockReturnValue({ onConflictDoUpdate: dailyConflictUpdate });
 
   const tx = {
+    select,
     execute: vi.fn().mockResolvedValue(undefined),
     insert: vi.fn((table: unknown) => {
       if (table === readingSessions) return { values: sessionValues };
@@ -143,6 +144,32 @@ describe('ReadingSessionRepository', () => {
       }),
     ]);
     expect(dailyConflictUpdate).toHaveBeenCalledOnce();
+  });
+
+  it('persists through a caller-owned transaction without opening another transaction', async () => {
+    const { repo, tx, transaction, sessionValues } = makeDbHarness({
+      fileRow: { bookId: 9, libraryId: 3 },
+      insertedIds: [{ id: 101 }],
+    });
+
+    const result = await repo.saveSessionInTransaction(
+      tx as never,
+      2,
+      4,
+      'caller-transaction',
+      new Date('2026-04-15T10:00:00.000Z'),
+      new Date('2026-04-15T10:01:00.000Z'),
+      60,
+      null,
+      42.5,
+      'kobo',
+    );
+
+    expect(result).toEqual({ kind: 'saved' });
+    expect(transaction).not.toHaveBeenCalled();
+    expect(sessionValues).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 2, bookFileId: 4, bookId: 9, sessionId: 'caller-transaction', source: 'kobo' }),
+    );
   });
 
   it('persists the provided source (e.g. kobo) instead of the web default', async () => {
