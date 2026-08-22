@@ -8,6 +8,7 @@ import type { KoboDeviceContext } from '../guards/kobo-token.guard';
 import type { KoboAnalyticsBody, KoboAnalyticsEvent } from '../kobo-analytics.types';
 import { KoboBookIdentityService } from './kobo-book-identity.service';
 import { KoboAnalyticsResolverService } from './kobo-analytics-resolver.service';
+import { KoboReadingStateService } from './kobo-reading-state.service';
 
 const DEBUG_PAYLOAD_MAX_LENGTH = 4000;
 
@@ -67,17 +68,25 @@ export class KoboAnalyticsService {
     private readonly resolver: KoboAnalyticsResolverService,
     private readonly readingSessionService: ReadingSessionService,
     private readonly bookService: BookService,
+    private readonly readingStateService: KoboReadingStateService,
   ) {}
 
   async ingest(body: KoboAnalyticsBody | null | undefined, user: RequestUser, device: KoboDeviceContext): Promise<void> {
     const events = this.normalizeEvents(body, user.id);
     this.logBatch(body, events, user.id, device.deviceId);
     const leaveContentContexts = this.buildLeaveContentContexts(events);
+    const cumulativeStatisticsByBookId = new Map<number, boolean>();
 
     for (const ev of events) {
       try {
         if (ev.EventType === 'LeaveContent') {
-          await this.handleLeaveContent(ev, user, device.deviceId, leaveContentContexts.get(ev) ?? { progressDelta: null, startedAtMs: null });
+          await this.handleLeaveContent(
+            ev,
+            user,
+            device.deviceId,
+            leaveContentContexts.get(ev) ?? { progressDelta: null, startedAtMs: null },
+            cumulativeStatisticsByBookId,
+          );
         } else if (ev.EventType === 'RateBook') {
           await this.handleRateBook(ev, user);
         }
@@ -129,7 +138,13 @@ export class KoboAnalyticsService {
     await this.bookService.bulkSetRating([bookId], rating, user);
   }
 
-  private async handleLeaveContent(ev: KoboAnalyticsEvent, user: RequestUser, deviceId: number, context: LeaveContentContext): Promise<void> {
+  private async handleLeaveContent(
+    ev: KoboAnalyticsEvent,
+    user: RequestUser,
+    deviceId: number,
+    context: LeaveContentContext,
+    cumulativeStatisticsByBookId: Map<number, boolean>,
+  ): Promise<void> {
     const volumeid = this.extractVolumeId(ev);
     const durationSeconds = parseKoboDurationSeconds(ev.Metrics);
     if (volumeid === null || durationSeconds === null) {
@@ -144,6 +159,16 @@ export class KoboAnalyticsService {
       this.logger.debug(
         `[kobo.analytics.session] [ignore] invalid volumeid userId=${user.id} eventId=${ev.Id} volumeid="${sanitizeLogValue(volumeid)}" event="${formatAnalyticsPayload(ev, 800)}"`,
       );
+      return;
+    }
+
+    let cumulativeStatisticsAreAuthoritative = cumulativeStatisticsByBookId.get(bookId);
+    if (cumulativeStatisticsAreAuthoritative === undefined) {
+      cumulativeStatisticsAreAuthoritative = await this.readingStateService.hasCumulativeStatistics(user.id, bookId);
+      cumulativeStatisticsByBookId.set(bookId, cumulativeStatisticsAreAuthoritative);
+    }
+    if (cumulativeStatisticsAreAuthoritative) {
+      this.logger.debug(`[kobo.analytics.session] [ignore] cumulative state authoritative userId=${user.id} bookId=${bookId} eventId=${ev.Id}`);
       return;
     }
 
